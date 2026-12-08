@@ -1,17 +1,26 @@
-"""Week 2 — chatbot API with conversation memory (AI Engineering 90-day plan).
+"""Week 3 — chatbot API with persistent memory (AI Engineering 90-day plan).
 
-Builds on Week 1 in the same repo, same file. The only change: the
-API now remembers what was said before, per session.
+Builds on Week 2 in the same repo, same file. The only change:
+memory no longer lives in the server's memory — it lives in a
+small SQLite database file, so restarting the server does NOT
+wipe it.
 
 How it works:
 - Each chat has a session_id (default "default"). Send the same
   session_id with every message in one conversation.
-- The server keeps the last 10 messages (5 back-and-forths) for each
-  session in memory, and sends that history to OpenAI with each new
-  message — so follow-up questions make sense.
-- POST /reset clears one session's memory. Restarting the server
-  clears all memory: this is in-memory only, on purpose. Saving
-  memory to a database is a later week.
+- Every message is saved to chat_memory.db (SQLite, built into
+  Python — no new package to install) in the project folder.
+- On each new message the server loads the last 10 messages
+  (5 back-and-forths) for that session from the database and
+  sends that history to OpenAI — so follow-up questions make
+  sense, even after a restart.
+- POST /reset clears one session's saved history.
+- GET /history?session_id=default shows what is saved, without
+  calling OpenAI — handy for proving the memory survived a restart.
+
+The proof this week is different from Week 2: send two messages,
+stop the server with Ctrl+C, start it again, and ask the follow-up
+again. In Week 2 it would forget. In Week 3 it remembers.
 
 Requires: Python 3.11, an OpenAI API key.
   pip install fastapi uvicorn openai
@@ -20,21 +29,68 @@ Requires: Python 3.11, an OpenAI API key.
   Open http://127.0.0.1:8000/docs to try it.
 """
 import os
+import sqlite3
+from pathlib import Path
 
 from fastapi import FastAPI
 from openai import OpenAI
 from pydantic import BaseModel
 
-app = FastAPI(title="Week 2 Chatbot API — with memory")
+app = FastAPI(title="Week 3 Chatbot API — with persistent memory")
 client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 # How many messages to remember per session (5 exchanges).
 MAX_HISTORY = 10
 
-# session_id -> list of {"role": ..., "content": ...} messages.
-# Plain dict on purpose: the lesson this week is the pattern,
-# not a database.
-sessions: dict[str, list[dict]] = {}
+# SQLite file next to main.py, so it travels with the project
+# and survives a server restart. Override with CHAT_DB_PATH
+# if you ever want it somewhere else.
+DB_PATH = Path(os.environ.get("CHAT_DB_PATH", Path(__file__).parent / "chat_memory.db"))
+
+
+def _connect():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL
+        )"""
+    )
+    return conn
+
+
+def load_history(session_id: str) -> list[dict]:
+    """Last MAX_HISTORY messages for one session, oldest first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE session_id = ?"
+            " ORDER BY id DESC LIMIT ?",
+            (session_id, MAX_HISTORY),
+        ).fetchall()
+    return [{"role": role, "content": content} for role, content in reversed(rows)]
+
+
+def save_message(session_id: str, role: str, content: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)",
+            (session_id, role, content),
+        )
+        # Keep only the most recent messages, so the history never
+        # grows forever (and never blows up the token bill).
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ? AND id NOT IN"
+            " (SELECT id FROM messages WHERE session_id = ?"
+            "  ORDER BY id DESC LIMIT ?)",
+            (session_id, session_id, MAX_HISTORY),
+        )
+
+
+def clear_session(session_id: str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
 
 
 class ChatRequest(BaseModel):
@@ -59,7 +115,7 @@ def health():
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
-    history = sessions.setdefault(req.session_id, [])
+    history = load_history(req.session_id)
     history.append({"role": "user", "content": req.message})
 
     response = client.chat.completions.create(
@@ -70,20 +126,23 @@ def chat(req: ChatRequest):
         ],
     )
     reply = response.choices[0].message.content or ""
-    history.append({"role": "assistant", "content": reply})
-
-    # Keep only the most recent messages, so the history never
-    # grows forever (and never blows up the token bill).
-    del history[: -MAX_HISTORY]
+    save_message(req.session_id, "user", req.message)
+    save_message(req.session_id, "assistant", reply)
 
     return ChatResponse(
         reply=reply,
         session_id=req.session_id,
-        messages_remembered=len(history),
+        messages_remembered=len(load_history(req.session_id)),
     )
 
 
 @app.post("/reset")
 def reset(req: ResetRequest):
-    sessions.pop(req.session_id, None)
+    clear_session(req.session_id)
     return {"status": "ok", "session_id": req.session_id, "message": "memory cleared"}
+
+
+@app.get("/history")
+def history(session_id: str = "default"):
+    messages = load_history(session_id)
+    return {"session_id": session_id, "messages": messages, "count": len(messages)}
